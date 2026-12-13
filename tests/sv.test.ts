@@ -1,0 +1,165 @@
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { add, create, officialAddons } from "sv";
+import { afterEach, expect, test } from "vite-plus/test";
+
+import auth from "../src/sv.ts";
+
+const roots: string[] = [];
+const rpc = "src/lib/server/rpc.ts";
+const schema = "src/lib/server/db/schema.ts";
+const tables = "src/lib/server/db/passwordless.ts";
+
+afterEach(() => {
+  for (const root of roots.splice(0)) rmSync(root, { force: true, recursive: true });
+});
+
+async function project(client: "libsql" | "postgres.js" | "mysql2" = "libsql") {
+  const cwd = mkdtempSync(join(tmpdir(), "passwordless-auth-"));
+  roots.push(cwd);
+  create({ cwd, name: "test-app", template: "minimal", types: "typescript" });
+
+  const read = (file: string) => readFileSync(join(cwd, file), "utf8");
+  function write(file: string, value: string) {
+    mkdirSync(dirname(join(cwd, file)), { recursive: true });
+    writeFileSync(join(cwd, file), value);
+  }
+
+  const { drizzle, tailwindcss } = officialAddons;
+  const database = client === "libsql" ? "sqlite" : client === "mysql2" ? "mysql" : "postgresql";
+  await add({
+    cwd,
+    addons: { drizzle, tailwindcss },
+    options: {
+      drizzle: { database, [database]: client, docker: false },
+      tailwindcss: { plugins: [] },
+    },
+  });
+
+  const install = async () => {
+    const { status } = await add({
+      cwd,
+      addons: { auth },
+      options: { "passwordless-auth": {} },
+    });
+    return status["passwordless-auth"];
+  };
+  const manifest = JSON.parse(read("package.json")) as { devDependencies: Record<string, string> };
+  manifest.devDependencies["@asguho/sveltekit-agentic-guardrails"] = "^0.1.0";
+  write("package.json", JSON.stringify(manifest, null, 2));
+  write(rpc, "export { command, form, prerender, query } from '$app/server';\n");
+  write("AGENTS.md", "# Keep project decisions here\n");
+  return { install, read, write, exists: (file: string) => existsSync(join(cwd, file)) };
+}
+
+test.each(["libsql", "postgres.js"] as const)(
+  "extends the official %s setup exactly once",
+  async (client) => {
+    const { install, read, write, exists } = await project(client);
+    const originalSchema = read(schema);
+    const originalEnv = read(".env");
+    const originalPage = read("src/routes/+page.svelte");
+    const originalClient = read("src/lib/server/db/index.ts");
+    expect(await install()).toBe("success");
+    expect(read(tables)).toContain(client === "libsql" ? "sqlite-core" : "pg-core");
+    expect(read(tables)).toContain(
+      client === "libsql" ? "=> integer(name)" : 'bigint(name, { mode: "number" })',
+    );
+    expect(read(schema)).toContain(originalSchema.trim());
+    expect(read("src/lib/server/db/index.ts")).toBe(originalClient);
+    expect(read("src/env.ts")).toContain("DATABASE_URL");
+    expect(read("src/env.ts")).toContain("PASSWORDLESS_EMAIL_TOKEN");
+    expect(read(".env")).toBe(originalEnv);
+    expect(read("src/routes/+page.svelte")).toBe(originalPage);
+    for (const route of ["login", "otp", "profile"]) {
+      expect(read(`src/routes/${route}/+page.svelte`)).toContain("#lib/features/auth/index.ts");
+      expect(exists(`src/routes/${route}/+page.server.ts`)).toBe(false);
+    }
+    expect(read(rpc)).toContain("requireUser");
+    expect(read("src/lib/features/auth/auth.remote.ts")).toContain("#lib/server/rpc.ts");
+    expect(read("tests/passwordless-auth.test.ts")).toContain("#lib/server/rpc.ts");
+    expect(read("tsconfig.json")).toContain("tests/passwordless-auth.test.ts");
+    expect(read("package.json")).toContain("vp test run");
+    expect(read("package.json")).toContain("valibot");
+    expect(read("AGENTS.md")).toContain("# Keep project decisions here");
+
+    write("src/routes/login/+page.svelte", "<h1>My custom login</h1>");
+    const customized = read(rpc) + "\nexport const policy = true;\n";
+    write(rpc, customized);
+    expect(await install()).toBe("success");
+    expect(read(rpc)).toBe(customized);
+    expect(read("src/routes/login/+page.svelte")).toBe("<h1>My custom login</h1>");
+    expect(read(schema).match(/passwordless\.ts/gu)).toHaveLength(1);
+    expect(read("AGENTS.md").match(/## Passwordless authentication/gu)).toHaveLength(1);
+    expect(read(".env.example").match(/PASSWORDLESS_EMAIL_TOKEN=/gu)).toHaveLength(1);
+  },
+);
+
+test.each([
+  [rpc, "", "guardrails"],
+  [rpc, "export const auth = true;", "custom"],
+  [schema, 'export const authUser = "existing";', "auth tables"],
+  ["src/lib/server/db/index.ts", 'import { drizzle } from "drizzle-orm/libsql";', "drizzle"],
+  ["src/routes/(staff)/otp/+server.ts", "export const POST = () => {};", "overwrite"],
+  ["src/routes/(staff)/login/+page.svelte", "<p>Existing login</p>", "overwrite"],
+  ["src/lib/features/auth/index.ts", "export const auth = true;", "overwrite"],
+  ["tests/passwordless-auth.test.ts", "export const custom = true;", "overwrite"],
+  ["src/env.ts", "export const variables = otherConfig();", "defineEnvVars"],
+])("does not partially install when %s conflicts", async (file, value, reason) => {
+  const { install, read, write, exists } = await project();
+  write(file, value);
+  const protectedFiles = [
+    rpc,
+    schema,
+    "package.json",
+    "tsconfig.json",
+    "src/env.ts",
+    ".env.example",
+    "AGENTS.md",
+    file,
+  ];
+  const before = protectedFiles.map(read);
+  expect(await install()).toEqual([expect.stringContaining(reason)]);
+  expect(protectedFiles.map(read)).toEqual(before);
+  expect(exists(tables)).toBe(false);
+  expect(exists("src/routes/otp/+page.svelte")).toBe(false);
+});
+
+test("preserves existing test commands, dependencies and optional request access", async () => {
+  const { install, read, write } = await project();
+  const manifest = JSON.parse(read("package.json")) as {
+    scripts: Record<string, string>;
+    devDependencies: Record<string, string>;
+  };
+  manifest.scripts.test = "vp test run --coverage";
+  manifest.devDependencies.valibot = "catalog:";
+  manifest.devDependencies["@standard-schema/spec"] = "catalog:";
+  manifest.devDependencies["@asguho/sveltekit-agentic-guardrails"] =
+    "file:../../vendor/guardrails.tgz";
+  write("package.json", JSON.stringify(manifest));
+  write(rpc, 'export { command, form, getRequestEvent, prerender, query } from "$app/server";');
+  expect(await install()).toBe("success");
+  expect(read("package.json")).toContain("vp test run --coverage");
+  expect(read("package.json").match(/"catalog:"/gu)).toHaveLength(2);
+  expect(read("package.json").match(/"valibot"/gu)).toHaveLength(1);
+  expect(read("package.json")).toContain("file:../../vendor/guardrails.tgz");
+  expect(read(rpc)).toContain("getRequestEvent");
+});
+
+test("reports an incompatible import map before generating broken imports", async () => {
+  const { install, read, write, exists } = await project();
+  write("package.json", read("package.json").replace("#lib/*", "#custom/*"));
+  const original = read(rpc);
+  expect(await install()).toEqual([expect.stringContaining("#lib/*")]);
+  expect(read(rpc)).toBe(original);
+  expect(exists(tables)).toBe(false);
+});
+
+test("rejects an unsupported driver before changing the project", async () => {
+  const { install, read, exists } = await project("mysql2");
+  const before = read(schema);
+  expect(await install()).toEqual([expect.stringContaining("postgres.js")]);
+  expect(read(schema)).toBe(before);
+  expect(exists(tables)).toBe(false);
+});

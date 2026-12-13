@@ -1,20 +1,17 @@
-import adapter from '@sveltejs/adapter-node';
-import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
-import tailwindcss from '@tailwindcss/vite';
-import { sveltekit } from '@sveltejs/kit/vite';
-import { defineConfig } from 'vite';
+import { defineConfig } from "vite-plus";
 
 export default defineConfig({
-	plugins: [
-		tailwindcss(),
-		sveltekit({
-			// Consult https://svelte.dev/docs/kit/integrations
-			// for more information about preprocessors
-			preprocess: vitePreprocess(),
-			compilerOptions: { experimental: { async: true } },
-			experimental: { remoteFunctions: true },
-			paths: { relative: false },
-			adapter: adapter()
-		})
-	]
+  pack: {
+    entry: ["src/sv.ts"],
+    format: "esm",
+    dts: false,
+    deps: { neverBundle: ["sv", "@sveltejs/sv-utils"] },
+  },
+  test: {
+    include: ["tests/**/*.test.ts"],
+  },
+  lint: {
+    ignorePatterns: ["dist/**", "templates/**"],
+    options: { typeAware: true, typeCheck: true },
+  },
 });

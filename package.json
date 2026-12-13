@@ -1,61 +1,50 @@
 {
-	"name": "sveltevitest",
-	"private": true,
-	"version": "0.0.1",
-	"type": "module",
-	"scripts": {
-		"dev": "bunx --bun vite dev",
-		"build": "bunx --bun vite build",
-		"preview": "bunx --bun vite preview",
-		"prepare": "svelte-kit sync || echo ''",
-		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
-		"check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
-		"test:unit": "vitest",
-		"test": "npm run test:unit -- --run",
-		"db:start": "docker compose up",
-		"db:push": "drizzle-kit push",
-		"db:generate": "drizzle-kit generate",
-		"db:migrate": "drizzle-kit migrate",
-		"db:studio": "drizzle-kit studio",
-		"format": "prettier --write .",
-		"lint": "prettier --check . && eslint ."
-	},
-	"devDependencies": {
-		"@eslint/compat": "^2.1.1",
-		"@eslint/js": "^10.0.1",
-		"@sveltejs/adapter-node": "^6.0.0-next.13",
-		"@sveltejs/kit": "^3.0.0-next.27",
-		"@sveltejs/load-config": "^0.2.3",
-		"@sveltejs/vite-plugin-svelte": "^7.3.1",
-		"@tailwindcss/vite": "^4.3.3",
-		"@types/bun": "^1.4.2",
-		"drizzle-kit": "^0.31.11",
-		"drizzle-orm": "^0.45.3",
-		"eslint": "^10.11.0",
-		"eslint-config-prettier": "^10.1.8",
-		"eslint-plugin-neverthrow": "^1.1.4",
-		"eslint-plugin-svelte": "^3.23.0",
-		"globals": "^17.12.0",
-		"postgres": "^3.4.9",
-		"prettier": "^3.9.9",
-		"prettier-plugin-svelte": "^4.1.1",
-		"prettier-plugin-tailwindcss": "^0.8.1",
-		"svelte": "^5.57.1",
-		"svelte-check": "^4.7.6",
-		"tailwindcss": "^4.3.3",
-		"typescript": "^6.0.3",
-		"typescript-eslint": "^8.70.1",
-		"vite": "^8.3.1"
-	},
-	"dependencies": {
-		"@oslojs/jwt": "^0.3.0",
-		"@oslojs/otp": "^1.1.0",
-		"email-verification-api": "^0.2.0",
-		"neverthrow": "^8.2.0",
-		"valibot": "^1.5.0"
-	},
-	"imports": {
-		"#lib": "./src/lib/index.js",
-		"#lib/*": "./src/lib/*"
-	}
+  "name": "@asguho/passwordless-auth",
+  "version": "0.1.0",
+  "description": "SvelteKit sv add-on for email codes, revocable Drizzle sessions and authenticated remote functions",
+  "keywords": [
+    "drizzle",
+    "passwordless",
+    "sv-add",
+    "svelte",
+    "sveltekit"
+  ],
+  "author": "asguho",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Asguho/passwordless-auth.git"
+  },
+  "files": [
+    "dist",
+    "templates"
+  ],
+  "type": "module",
+  "exports": {
+    ".": "./dist/sv.mjs",
+    "./sv": "./dist/sv.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "vp pack",
+    "prepack": "vp pack",
+    "test": "vp pack && vp test",
+    "check": "vp check",
+    "test:app": "node scripts/test-app.mjs"
+  },
+  "devDependencies": {
+    "@sveltejs/sv-utils": "^1.2.0",
+    "@types/node": "^26.6.5",
+    "sv": "^1.9.0",
+    "typescript": "^6.0.3",
+    "vite-plus": "1.10.0"
+  },
+  "peerDependencies": {
+    "@sveltejs/sv-utils": "^1.2.0",
+    "sv": "^1.9.0"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  }
 }
