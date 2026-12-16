@@ -1,6 +1,6 @@
 import { dev } from "$app/env";
 import { PASSWORDLESS_EMAIL_TOKEN, PASSWORDLESS_EMAIL_URL } from "$app/env/private";
-import { codeLifetime } from "./store.ts";
+import { FIVE_MINUTES_IN_SECONDS as codeLifetime } from "./session.ts";
 
 export async function deliverCode(email: string, code: string) {
   const url = PASSWORDLESS_EMAIL_URL;

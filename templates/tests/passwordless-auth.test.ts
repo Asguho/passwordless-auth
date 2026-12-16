@@ -1,8 +1,15 @@
-import { object, string } from "valibot";
+import { z } from "zod";
 import { beforeEach, expect, test, vi } from "vite-plus/test";
-import { command, currentUser, form, publicQuery, query } from "#lib/server/rpc.ts";
+import { jwtCookies } from "#lib/server/auth/jwt.ts";
+import { command, form, query } from "#lib/server/rpc.ts";
 
-vi.mock("#lib/server/auth/session.ts", () => ({ currentUser: vi.fn() }));
+const event = vi.hoisted(() => ({
+  locals: { authUser: null as typeof user | null },
+  cookies: { get: vi.fn(), set: vi.fn() },
+  request: new Request("https://example.com"),
+  getClientAddress: () => "192.0.2.1",
+  fetch: vi.fn(),
+}));
 const define = vi.hoisted(
   () =>
     (...args: ReadonlyArray<unknown>) =>
@@ -13,16 +20,16 @@ vi.mock("$app/server", () => {
     query: define,
     command: define,
     form: (...args: ReadonlyArray<unknown>) => ({ submit: define(...args) }),
-    getRequestEvent: vi.fn(),
+    getRequestEvent: () => event,
     prerender: define,
   };
 });
 
-const user = { id: "account", email: "person@example.com", sessionId: "session" };
-const input = object({ name: string() });
+const user = { id: 1, email: "person@example.com", sessionId: 2 };
+const input = z.object({ name: z.string() });
 
 beforeEach(() => {
-  vi.mocked(currentUser).mockReturnValue(null);
+  event.locals.authUser = null;
 });
 
 test("rejects anonymous calls before running a protected handler", async () => {
@@ -35,22 +42,92 @@ test("rejects anonymous calls before running a protected handler", async () => {
 });
 
 test("reads the session on each call and passes the user after validated input", async () => {
-  const request = command(input, (data, account) => [data.name, account.id]);
+  const request = command(input, (data, { user: account }) => [data.name, account.id]);
   const data = { name: "Ada" };
-  vi.mocked(currentUser).mockResolvedValueOnce(user);
+  event.locals.authUser = user;
   await expect(request(data)).resolves.toEqual(["Ada", user.id]);
+  event.locals.authUser = null;
   await expect(request(data)).rejects.toMatchObject({ status: 401 });
-  vi.mocked(currentUser).mockResolvedValue(user);
-  await expect(query(input, (value, account) => [value, account])(data)).resolves.toEqual([
-    data,
-    user,
-  ]);
+  event.locals.authUser = user;
+  await expect(query(input, (value, { user: account }) => [value, account])(data)).resolves.toEqual(
+    [data, user],
+  );
   const run = vi.fn();
   await form(run).submit();
-  expect(run).toHaveBeenCalledWith(user);
+  expect(run).toHaveBeenCalledWith({ ...event, user });
 });
 
-test("allows anonymous access through an explicit public helper", async () => {
-  const request = publicQuery(() => Promise.resolve("public"));
+test("allows anonymous access through an explicit policy", async () => {
+  const request = query({ authorized: false }, () => Promise.resolve("public"));
   await expect(request()).resolves.toBe("public");
+});
+
+test("checks permissions before calling handlers", async () => {
+  const run = vi.fn();
+  const authorized = vi.fn(async (account: typeof user) => account.id === 99);
+  const guarded = command(input, { authorized }, run);
+  await expect(guarded({ name: "Ada" })).rejects.toMatchObject({ status: 401 });
+  expect(authorized).not.toHaveBeenCalled();
+  event.locals.authUser = user;
+  await expect(guarded({ name: "Ada" })).rejects.toMatchObject({ status: 403 });
+  expect(authorized).toHaveBeenCalledWith(user);
+  expect(run).not.toHaveBeenCalled();
+  await expect(
+    query(
+      { authorized: (account) => account.id === user.id },
+      ({ user: account }) => account.email,
+    )(),
+  ).resolves.toBe(user.email);
+  await expect(command({ authorized: true }, ({ user: account }) => account.id)()).resolves.toBe(
+    user.id,
+  );
+});
+
+test("queries expose only cookie reads", async () => {
+  event.locals.authUser = user;
+  const read = query(({ cookies }) => {
+    type Writes = Extract<keyof typeof cookies, "set" | "delete">;
+    const noWrites: [Writes] extends [never] ? true : false = true;
+    return noWrites && cookies.get("theme");
+  });
+  event.cookies.get.mockReturnValueOnce("dark");
+  await expect(read()).resolves.toBe("dark");
+});
+
+test("passes request context last, including optional identity for public handlers", async () => {
+  const run = vi.fn();
+  await form({ authorized: false }, run).submit();
+  await command(input, { authorized: false }, run)({ name: "Ada" });
+  const context = { ...event, user: null };
+  expect(run.mock.calls).toEqual([[context], [{ name: "Ada" }, context]]);
+  event.locals.authUser = user;
+  await expect(query({ authorized: false }, ({ user: account }) => account)()).resolves.toBe(user);
+});
+
+test("passes the original cookie jar and issue helper to validated forms", async () => {
+  const run = vi.fn();
+  const issue = vi.fn();
+  event.locals.authUser = user;
+  const submit = form(input, run).submit;
+  await Reflect.apply(submit, undefined, [{ name: "Ada" }, issue]);
+  expect(run).toHaveBeenCalledWith({ name: "Ada" }, issue, { ...event, user });
+  expect(run.mock.calls[0]?.[2].cookies).toBe(event.cookies);
+});
+
+test("JWT cookies return set arguments and verify only their own payloads", async () => {
+  const createJwtCookie = await jwtCookies(Buffer.alloc(32, 1).toString("base64"), true);
+  const schema = z.object({ id: z.number() });
+  const session = createJwtCookie({ name: "session", schema, expiration: 300 });
+  const other = createJwtCookie({ name: "other", schema, expiration: 300 });
+  const record = { id: 1, userAgent: "private" };
+  const [name, token, options] = await session.create(record);
+  expect(name).toBe("__Host-session");
+  expect(options).toMatchObject({ path: "/", httpOnly: true, secure: true, sameSite: "lax" });
+  const claims = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString());
+  expect(claims.value).toEqual({ id: 1 });
+  expect(options.expires.getTime()).toBe(claims.exp * 1000);
+  expect(await session.verify(token)).toEqual({ id: 1 });
+  expect(await other.verify(token)).toBeNull();
+  expect(await session.verify(undefined)).toBeNull();
+  expect(await session.verify("invalid")).toBeNull();
 });

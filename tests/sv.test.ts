@@ -62,9 +62,10 @@ test.each(["libsql", "postgres.js"] as const)(
     const originalPage = read("src/routes/+page.svelte");
     const originalClient = read("src/lib/server/db/index.ts");
     expect(await install()).toBe("success");
+    expect(read(tables)).not.toContain("user_email_lowercase");
     expect(read(tables)).toContain(client === "libsql" ? "sqlite-core" : "pg-core");
     expect(read(tables)).toContain(
-      client === "libsql" ? "=> integer(name)" : 'bigint(name, { mode: "number" })',
+      client === "libsql" ? 'mode: "timestamp"' : 'timestamp("issued_at")',
     );
     expect(read(schema)).toContain(originalSchema.trim());
     expect(read("src/lib/server/db/index.ts")).toBe(originalClient);
@@ -77,11 +78,25 @@ test.each(["libsql", "postgres.js"] as const)(
       expect(exists(`src/routes/${route}/+page.server.ts`)).toBe(false);
     }
     expect(read(rpc)).toContain("requireUser");
+    expect(read(rpc)).not.toContain("publicQuery");
+    expect(read("src/hooks.server.ts")).toContain("handleAuth as handle");
+    for (const name of ["users", "sessions"]) {
+      expect(read(`src/lib/features/auth/queries/${name}.ts`)).toContain("#lib/server/db/index.ts");
+    }
+    expect(exists("src/lib/features/auth/queries/auth.ts")).toBe(false);
+    expect(read("src/lib/features/auth/server/auth.ts")).toContain("Users.getByEmail(email)");
+    expect(read("src/lib/features/auth/server/index.ts")).toContain("Sessions.refresh(");
+    expect(read("package.json")).not.toContain("valibot");
+    expect(read("src/env.ts")).toContain("AUTH_SECRET");
+    expect(read(".env.example").match(/AUTH_SECRET=/gu)).toHaveLength(1);
+    for (const dependency of ["@oslojs/jwt", "@oslojs/otp", "better-result"]) {
+      expect(read("package.json")).toContain(dependency);
+    }
     expect(read("src/lib/features/auth/auth.remote.ts")).toContain("#lib/server/rpc.ts");
     expect(read("tests/passwordless-auth.test.ts")).toContain("#lib/server/rpc.ts");
     expect(read("tsconfig.json")).toContain("tests/passwordless-auth.test.ts");
     expect(read("package.json")).toContain("vp test run");
-    expect(read("package.json")).toContain("valibot");
+    expect(read("package.json")).toContain("zod");
     expect(read("AGENTS.md")).toContain("# Keep project decisions here");
 
     write("src/routes/login/+page.svelte", "<h1>My custom login</h1>");
@@ -97,8 +112,12 @@ test.each(["libsql", "postgres.js"] as const)(
 );
 
 test.each([
+  ["src/hooks.server.ts", "export const handle = custom;", "overwrite"],
+  ["src/hooks.server.js", "export const handle = custom;", "overwrite"],
   [rpc, "", "guardrails"],
   [rpc, "export const auth = true;", "custom"],
+  [schema, 'export const accounts = sqliteTable("user", {});', "auth tables"],
+  [schema, 'export const sessionTable = "existing";', "auth tables"],
   [schema, 'export const authUser = "existing";', "auth tables"],
   ["src/lib/server/db/index.ts", 'import { drizzle } from "drizzle-orm/libsql";', "drizzle"],
   ["src/routes/(staff)/otp/+server.ts", "export const POST = () => {};", "overwrite"],
@@ -126,14 +145,14 @@ test.each([
   expect(exists("src/routes/otp/+page.svelte")).toBe(false);
 });
 
-test("preserves existing test commands, dependencies and optional request access", async () => {
+test("preserves test commands and dependencies while removing legacy request access", async () => {
   const { install, read, write } = await project();
   const manifest = JSON.parse(read("package.json")) as {
     scripts: Record<string, string>;
     devDependencies: Record<string, string>;
   };
   manifest.scripts.test = "vp test run --coverage";
-  manifest.devDependencies.valibot = "catalog:";
+  manifest.devDependencies.zod = "catalog:";
   manifest.devDependencies["@standard-schema/spec"] = "catalog:";
   manifest.devDependencies["@asguho/sveltekit-agentic-guardrails"] =
     "file:../../vendor/guardrails.tgz";
@@ -142,9 +161,9 @@ test("preserves existing test commands, dependencies and optional request access
   expect(await install()).toBe("success");
   expect(read("package.json")).toContain("vp test run --coverage");
   expect(read("package.json").match(/"catalog:"/gu)).toHaveLength(2);
-  expect(read("package.json").match(/"valibot"/gu)).toHaveLength(1);
+  expect(read("package.json").match(/"zod"/gu)).toHaveLength(1);
   expect(read("package.json")).toContain("file:../../vendor/guardrails.tgz");
-  expect(read(rpc)).toContain("getRequestEvent");
+  expect(read(rpc)).not.toMatch(/export \{[^}]*getRequestEvent/u);
 });
 
 test("reports an incompatible import map before generating broken imports", async () => {

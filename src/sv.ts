@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, globSync, readFileSync } from "node:fs";
 import path from "node:path";
 
@@ -13,11 +14,10 @@ const schema = `${database}/schema.ts`;
 const tables = `${database}/passwordless.ts`;
 const rpcTest = "tests/passwordless-auth.test.ts";
 const templates = path.resolve(import.meta.dirname, "../templates");
-const authExports =
-  'export { authChallenge, authRateLimit, authSession, authUser } from "./passwordless.ts";';
+const authExports = 'export { sessionTable, userTable } from "./passwordless.ts";';
 const routes = new Set(["login", "otp", "profile"]);
 
-const emailVariables = ["PASSWORDLESS_EMAIL_URL", "PASSWORDLESS_EMAIL_TOKEN"];
+const authVariables = ["AUTH_SECRET", "PASSWORDLESS_EMAIL_URL", "PASSWORDLESS_EMAIL_TOKEN"];
 
 type AppManifest = {
   imports?: Record<string, unknown>;
@@ -26,7 +26,12 @@ type AppManifest = {
   devDependencies?: Record<string, string>;
 };
 
+// Only replace the unmodified guardrails context template or the legacy re-export.
+const guardrailsContextHash = "930a037c03661b33206e3db11da3a4d3a296910e3573ffc1dcbc20661331cc8d";
+
 function isGuardrailsRpc(source: string) {
+  const digest = createHash("sha256").update(source.replaceAll("\r\n", "\n").trim()).digest("hex");
+  if (digest === guardrailsContextHash) return true;
   const { ast, comments } = parse.script(source);
   const [statement] = ast.body;
   if (
@@ -71,12 +76,18 @@ function driver(source: string) {
 }
 
 function tableSource(source: string, client: "libsql" | "postgres-js") {
-  if (client === "libsql") return source;
+  if (client === "postgres-js") return source;
   return source
-    .replace("drizzle-orm/sqlite-core", "drizzle-orm/pg-core")
-    .replaceAll("sqliteTable", "pgTable")
-    .replace("import {", "import { bigint,")
-    .replace("=> integer(name)", '=> bigint(name, { mode: "number" })');
+    .replace(
+      'import { pgTable, serial, integer, varchar, timestamp } from "drizzle-orm/pg-core";',
+      'import { sql } from "drizzle-orm";\nimport { sqliteTable, integer, text } from "drizzle-orm/sqlite-core";',
+    )
+    .replaceAll("pgTable", "sqliteTable")
+    .replaceAll("serial(", "integer(")
+    .replaceAll(".primaryKey()", ".primaryKey({ autoIncrement: true })")
+    .replaceAll("varchar", "text")
+    .replace(/timestamp\(([^)]+)\)/u, 'integer($1, { mode: "timestamp" })')
+    .replace(".defaultNow()", ".default(sql`(unixepoch())`)");
 }
 
 function conflictingRoute(cwd: string) {
@@ -111,11 +122,14 @@ function privateEnvironment(source: string) {
       continue;
     const [variables] = call.arguments;
     if (variables?.type !== "ObjectExpression") return;
-    for (const name of emailVariables) {
+    for (const name of authVariables) {
       if (js.object.findProperty(variables, { name })) return;
       js.object.property(variables, {
         name,
-        fallback: js.common.parseExpression('({ schema: (value) => value ?? "" })'),
+        fallback:
+          name === "AUTH_SECRET"
+            ? js.common.parseExpression('({ description: "32 random bytes in base64" })')
+            : js.common.parseExpression('({ schema: (value) => value ?? "" })'),
       });
     }
     return script.generateCode();
@@ -123,13 +137,13 @@ function privateEnvironment(source: string) {
 }
 
 function exampleEnvironment(source: string) {
-  const missing = emailVariables
+  const missing = authVariables
     .filter((name) => !new RegExp(`^\\s*${name}\\s*=`, "mu").test(source))
     .map((name) => `${name}=\n`);
   if (missing.length === 0) return false;
   return [
     source.trimEnd(),
-    "# Passwordless email delivery (required outside development)",
+    "# Generate AUTH_SECRET with openssl rand -base64 32. Email delivery is required outside development.",
     missing.join(""),
   ].join("\n");
 }
@@ -188,13 +202,17 @@ export default defineAddon({
         `Found a custom ${rpc}. Merge the passwordless RPC helpers manually to keep your policy.`,
       );
     }
-    const conflict = conflictingRoute(cwd) ?? outputs.find((file) => file !== rpc && exists(file));
+    const conflict =
+      (exists("src/hooks.server.js") && "src/hooks.server.js") ||
+      conflictingRoute(cwd) ||
+      outputs.find((file) => file !== rpc && exists(file));
     if (conflict)
       return cancel(`Refusing to overwrite ${conflict}. Resolve the conflict and retry.`);
     if (
-      /\b(?:authUser|authSession|authChallenge|authRateLimit|auth_user|auth_session|auth_challenge|auth_rate_limit)\b/u.test(
+      /\b(?:userTable|sessionTable|authUser|authSession|authChallenge|authRateLimit|auth_user|auth_session|auth_challenge|auth_rate_limit)\b/u.test(
         config,
-      )
+      ) ||
+      /\b(?:pgTable|sqliteTable)\s*\(\s*["'](?:user|session)["']/u.test(config)
     ) {
       return cancel(`Found existing auth tables in ${schema}. Resolve the conflict and retry.`);
     }
@@ -202,7 +220,7 @@ export default defineAddon({
     const env = privateEnvironment(loadFile(cwd, "src/env.ts"));
     if (!env) {
       return cancel(
-        "Expected SvelteKit 3 defineEnvVars in src/env.ts with no existing PASSWORDLESS_EMAIL_URL or PASSWORDLESS_EMAIL_TOKEN.",
+        "Expected SvelteKit 3 defineEnvVars in src/env.ts with no existing AUTH_SECRET, PASSWORDLESS_EMAIL_URL or PASSWORDLESS_EMAIL_TOKEN.",
       );
     }
     const tsconfig = transforms.json<{ include?: string[] }>(({ data }) => {
@@ -234,11 +252,15 @@ export default defineAddon({
     );
     const declared = (pkg: string) =>
       manifest.dependencies?.[pkg] ?? manifest.devDependencies?.[pkg];
-    if (!declared("valibot")) sv.dependency("valibot", "^1.2.0");
+    if (!declared("@oslojs/jwt")) sv.dependency("@oslojs/jwt", "^0.3.0");
+    if (!declared("@oslojs/otp")) sv.dependency("@oslojs/otp", "^1.1.0");
+    if (!declared("better-result")) sv.dependency("better-result", "^3.0.1");
+    if (!declared("zod")) sv.dependency("zod", "^4.0.0");
     if (!declared("@standard-schema/spec")) sv.devDependency("@standard-schema/spec", "^1.1.0");
   },
 
   nextSteps: () => [
+    "Set AUTH_SECRET to the output of openssl rand -base64 32 in your private environment.",
     "Check DATABASE_URL and run the app's db:push script on a fresh development database.",
     "Start the dev server and open /login. With local delivery, read the code in your terminal.",
     "Configure PASSWORDLESS_EMAIL_URL and PASSWORDLESS_EMAIL_TOKEN before deployment.",
