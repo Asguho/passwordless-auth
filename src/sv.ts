@@ -11,13 +11,11 @@ const guardrails = "@asguho/sveltekit-agentic-guardrails";
 const rpc = "src/lib/server/rpc.ts";
 const database = "src/lib/server/db";
 const schema = `${database}/schema.ts`;
+const dbEntry = `${database}/index.ts`;
 const tables = `${database}/passwordless.ts`;
 const rpcTest = "tests/passwordless-auth.test.ts";
 const templates = path.resolve(import.meta.dirname, "../templates");
 const authExports = 'export { sessionTable, userTable } from "./passwordless.ts";';
-const routes = new Set(["login", "otp", "profile"]);
-
-const authVariables = ["AUTH_SECRET", "PASSWORDLESS_EMAIL_URL", "PASSWORDLESS_EMAIL_TOKEN"];
 
 type AppManifest = {
   imports?: Record<string, unknown>;
@@ -90,16 +88,18 @@ function tableSource(source: string, client: "libsql" | "postgres-js") {
     .replace(".defaultNow()", ".default(sql`(unixepoch())`)");
 }
 
-function conflictingRoute(cwd: string) {
-  return globSync("src/routes/**/+{page,server}*", { cwd }).find((file) => {
-    const route = path
-      .dirname(file)
-      .split(path.sep)
-      .slice(2)
-      .filter((segment) => !segment.startsWith("("))
-      .join("/");
-    return routes.has(route);
-  });
+function appLocals(source: string) {
+  const script = parse.script(source);
+  const locals = js.kit.addGlobalAppInterface(script.ast, { name: "Locals" });
+  if (locals.body.body.some((member) => js.common.hasTypeProperty(member, { name: "user" })))
+    return;
+  locals.body.body.push(
+    js.common.createTypeProperty(
+      "user",
+      'import("#lib/features/auth/server/index.ts").SessionUser | null',
+    ),
+  );
+  return script.generateCode();
 }
 
 function privateEnvironment(source: string) {
@@ -122,29 +122,21 @@ function privateEnvironment(source: string) {
       continue;
     const [variables] = call.arguments;
     if (variables?.type !== "ObjectExpression") return;
-    for (const name of authVariables) {
-      if (js.object.findProperty(variables, { name })) return;
-      js.object.property(variables, {
-        name,
-        fallback:
-          name === "AUTH_SECRET"
-            ? js.common.parseExpression('({ description: "32 random bytes in base64" })')
-            : js.common.parseExpression('({ schema: (value) => value ?? "" })'),
-      });
-    }
+    if (js.object.findProperty(variables, { name: "AUTH_SECRET" })) return;
+    js.object.property(variables, {
+      name: "AUTH_SECRET",
+      fallback: js.common.parseExpression('({ description: "32 random bytes in base64" })'),
+    });
     return script.generateCode();
   }
 }
 
 function exampleEnvironment(source: string) {
-  const missing = authVariables
-    .filter((name) => !new RegExp(`^\\s*${name}\\s*=`, "mu").test(source))
-    .map((name) => `${name}=\n`);
-  if (missing.length === 0) return false;
+  if (/^\s*AUTH_SECRET\s*=/mu.test(source)) return false;
   return [
     source.trimEnd(),
-    "# Generate AUTH_SECRET with openssl rand -base64 32. Email delivery is required outside development.",
-    missing.join(""),
+    "# Generate AUTH_SECRET with openssl rand -base64 32.",
+    "AUTH_SECRET=\n",
   ].join("\n");
 }
 
@@ -167,32 +159,28 @@ export default defineAddon({
       return cancel("Passwordless auth requires SvelteKit 3.");
     }
     const manifest = JSON.parse(loadFile(cwd, "package.json")) as AppManifest;
-    if (
-      directory.lib !== "src/lib" ||
-      directory.kitRoutes !== "src/routes" ||
-      manifest.imports?.["#lib/*"] !== "./src/lib/*"
-    ) {
-      return cancel(
-        "Passwordless auth expects src/lib, src/routes and the default #lib/* import mapping.",
-      );
+    if (directory.lib !== "src/lib" || manifest.imports?.["#lib/*"] !== "./src/lib/*") {
+      return cancel("Passwordless auth expects src/lib and the default #lib/* import mapping.");
     }
     const source = loadFile(cwd, rpc);
     if (!dependencyVersion(guardrails) || !source) {
       return cancel(`Run sv add ${guardrails} first to create ${rpc}.`);
     }
     const config = loadFile(cwd, schema);
-    const client = driver(loadFile(cwd, `${database}/index.ts`));
+    const dbSource = loadFile(cwd, dbEntry);
+    const client = driver(dbSource);
     if (!dependencyVersion("drizzle-orm") || !client || !config) {
       return cancel("Requires sv add drizzle with SQLite (libsql) or PostgreSQL (postgres.js).");
     }
-    const files = globSync("**/*.{ts,svelte}", { cwd: templates }).map((file) => ({
+    const files = globSync("**/*.ts", { cwd: templates }).map((file) => ({
       output: file.split(path.sep).join("/"),
       content: readFileSync(path.join(templates, file), "utf8"),
     }));
     const outputs = files.map(({ output }) => output);
     const exists = (file: string) => existsSync(path.join(cwd, file));
     if (
-      source.includes("./auth/session.ts") &&
+      source.includes("locals.user") &&
+      dbSource.includes("./results.ts") &&
       config.includes("./passwordless.ts") &&
       outputs.every(exists)
     )
@@ -204,7 +192,6 @@ export default defineAddon({
     }
     const conflict =
       (exists("src/hooks.server.js") && "src/hooks.server.js") ||
-      conflictingRoute(cwd) ||
       outputs.find((file) => file !== rpc && exists(file));
     if (conflict)
       return cancel(`Refusing to overwrite ${conflict}. Resolve the conflict and retry.`);
@@ -217,10 +204,20 @@ export default defineAddon({
       return cancel(`Found existing auth tables in ${schema}. Resolve the conflict and retry.`);
     }
 
+    if (/\b(?:sessionTable|userTable|getFirstOrNull|getFirstOrThrow)\b/u.test(dbSource)) {
+      return cancel(
+        `Found conflicting auth exports in ${dbEntry}. Resolve the conflict and retry.`,
+      );
+    }
+    const locals = appLocals(loadFile(cwd, "src/app.d.ts"));
+    if (!locals)
+      return cancel(
+        "Expected an App namespace in src/app.d.ts without an existing App.Locals.user.",
+      );
     const env = privateEnvironment(loadFile(cwd, "src/env.ts"));
     if (!env) {
       return cancel(
-        "Expected SvelteKit 3 defineEnvVars in src/env.ts with no existing AUTH_SECRET, PASSWORDLESS_EMAIL_URL or PASSWORDLESS_EMAIL_TOKEN.",
+        "Expected SvelteKit 3 defineEnvVars in src/env.ts with no existing AUTH_SECRET.",
       );
     }
     const tsconfig = transforms.json<{ include?: string[] }>(({ data }) => {
@@ -232,6 +229,7 @@ export default defineAddon({
     for (const { output, content } of files) {
       sv.file(output, () => (output === tables ? tableSource(content, client) : content));
     }
+    sv.file("src/app.d.ts", () => locals);
     sv.file("src/env.ts", () => env);
     if (tsconfig) sv.file("tsconfig.json", () => tsconfig);
     if (!manifest.scripts?.test) {
@@ -243,6 +241,14 @@ export default defineAddon({
         }),
       );
     }
+    sv.file(
+      dbEntry,
+      (content) => `${content.trimEnd()}
+
+export { sessionTable, userTable } from "./schema.ts";
+export { getFirstOrNull, getFirstOrThrow } from "./results.ts";
+`,
+    );
     sv.file(schema, (content) => `${content.trimEnd()}\n\n${authExports}\n`);
     sv.file(".env.example", exampleEnvironment);
     sv.file("AGENTS.md", (content) =>
@@ -262,8 +268,8 @@ export default defineAddon({
   nextSteps: () => [
     "Set AUTH_SECRET to the output of openssl rand -base64 32 in your private environment.",
     "Check DATABASE_URL and run the app's db:push script on a fresh development database.",
-    "Start the dev server and open /login. With local delivery, read the code in your terminal.",
-    "Configure PASSWORDLESS_EMAIL_URL and PASSWORDLESS_EMAIL_TOKEN before deployment.",
+    "Build your login, OTP, registration and profile pages. Set destinations in src/lib/server/auth-routes/index.ts.",
+    "Implement sendOTPCode in src/lib/features/auth/server/otp.ts before deployment.",
     "Review existing remote functions. query, form and command now require a session.",
   ],
 });

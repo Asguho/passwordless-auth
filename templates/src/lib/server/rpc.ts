@@ -13,9 +13,10 @@ import type {
 } from "$app/server";
 import type { StandardSchemaV1 } from "@standard-schema/spec";
 import type { Cookies, RequestEvent } from "@sveltejs/kit";
+import { authRoutes } from "./auth-routes/index.ts";
 import { error, redirect } from "@sveltejs/kit";
-import type { User } from "./auth/session.ts";
-export type { User };
+
+export type SessionUser = NonNullable<App.Locals["user"]>;
 
 export { prerender } from "$app/server";
 
@@ -31,17 +32,17 @@ type QueryContext = Omit<Context, "cookies"> & {
   readonly cookies: Readonly<Pick<Cookies, "get" | "getAll">>;
 };
 
-type Auth<C, U = User> = C & { readonly user: U };
-type Protected = { readonly authorized: true | ((user: User) => Result<boolean>) };
+type Auth<C, U = SessionUser> = C & { readonly user: U };
+type Protected = { readonly authorized: true | ((user: SessionUser) => Result<boolean>) };
 type Anonymous = { readonly authorized: false };
 type Action = "query" | "command" | "form";
 
-async function requireUser(action: Action, policy: Protected, user: User | null) {
+async function requireUser(action: Action, policy: Protected, user: SessionUser | null) {
   if (!user) {
     if (action === "command") {
       error(401, "Please sign in");
     }
-    redirect(303, "/login");
+    redirect(303, authRoutes.login);
   }
   if (typeof policy.authorized === "function" && !(await policy.authorized(user))) {
     error(403, "Forbidden");
@@ -53,11 +54,11 @@ type Handler<A extends readonly unknown[], C, T> = (...args: readonly [...A, C])
 type Call<A extends readonly unknown[], T> =
   | readonly [Handler<A, Auth<Context>, T>]
   | readonly [Protected, Handler<A, Auth<Context>, T>]
-  | readonly [Anonymous, Handler<A, Auth<Context, User | null>, T>];
+  | readonly [Anonymous, Handler<A, Auth<Context, SessionUser | null>, T>];
 
 function isAnonymous<A extends readonly unknown[], T>(
   call: Call<A, T>,
-): call is readonly [Anonymous, Handler<A, Auth<Context, User | null>, T>] {
+): call is readonly [Anonymous, Handler<A, Auth<Context, SessionUser | null>, T>] {
   return call.length === 2 && call[0].authorized === false;
 }
 
@@ -66,10 +67,10 @@ function authorize<A extends readonly unknown[], T>(action: Action, call: Call<A
     const { request, cookies, locals, getClientAddress, fetch } = getRequestEvent();
     const context = { request, cookies, locals, getClientAddress, fetch };
     if (isAnonymous(call)) {
-      return call[1](...args, { ...context, user: locals.authUser });
+      return call[1](...args, { ...context, user: locals.user });
     }
     const policy = call.length === 1 ? ({ authorized: true } as const) : call[0];
-    const user = await requireUser(action, policy, locals.authUser);
+    const user = await requireUser(action, policy, locals.user);
     const run = call.length === 1 ? call[0] : call[1];
     return run(...args, { ...context, user });
   };
@@ -90,7 +91,7 @@ export function query<T>(
 ): RemoteQueryFunction<void, T>;
 export function query<T>(
   policy: Anonymous,
-  run: Handler<[], Auth<QueryContext, User | null>, T>,
+  run: Handler<[], Auth<QueryContext, SessionUser | null>, T>,
 ): RemoteQueryFunction<void, T>;
 export function query<S extends StandardSchemaV1, T>(
   schema: S,
@@ -104,7 +105,7 @@ export function query<S extends StandardSchemaV1, T>(
 export function query<S extends StandardSchemaV1, T>(
   schema: S,
   policy: Anonymous,
-  run: Handler<[StandardSchemaV1.InferOutput<S>], Auth<QueryContext, User | null>, T>,
+  run: Handler<[StandardSchemaV1.InferOutput<S>], Auth<QueryContext, SessionUser | null>, T>,
 ): RemoteQueryFunction<StandardSchemaV1.InferInput<S>, T, StandardSchemaV1.InferOutput<S>>;
 export function query<S extends StandardSchemaV1, T>(
   ...args: Options<S, [StandardSchemaV1.InferOutput<S>], T>
@@ -124,7 +125,7 @@ export function command<T>(
 ): RemoteCommand<void, T>;
 export function command<T>(
   policy: Anonymous,
-  run: Handler<[], Auth<Context, User | null>, T>,
+  run: Handler<[], Auth<Context, SessionUser | null>, T>,
 ): RemoteCommand<void, T>;
 export function command<S extends StandardSchemaV1, T>(
   schema: S,
@@ -138,7 +139,7 @@ export function command<S extends StandardSchemaV1, T>(
 export function command<S extends StandardSchemaV1, T>(
   schema: S,
   policy: Anonymous,
-  run: Handler<[StandardSchemaV1.InferOutput<S>], Auth<Context, User | null>, T>,
+  run: Handler<[StandardSchemaV1.InferOutput<S>], Auth<Context, SessionUser | null>, T>,
 ): RemoteCommand<StandardSchemaV1.InferInput<S>, T>;
 export function command<S extends StandardSchemaV1, T>(
   ...args: Options<S, [StandardSchemaV1.InferOutput<S>], T>
@@ -164,7 +165,7 @@ export function form<T>(run: Handler<[], Auth<Context>, T>): RemoteForm<void, T>
 export function form<T>(policy: Protected, run: Handler<[], Auth<Context>, T>): RemoteForm<void, T>;
 export function form<T>(
   policy: Anonymous,
-  run: Handler<[], Auth<Context, User | null>, T>,
+  run: Handler<[], Auth<Context, SessionUser | null>, T>,
 ): RemoteForm<void, T>;
 export function form<S extends FormSchema, T>(
   schema: S,
@@ -188,7 +189,7 @@ export function form<S extends FormSchema, T>(
   policy: Anonymous,
   run: Handler<
     [StandardSchemaV1.InferOutput<S>, RemoteFormInvalidField<StandardSchemaV1.InferInput<S>>],
-    Auth<Context, User | null>,
+    Auth<Context, SessionUser | null>,
     T
   >,
 ): RemoteForm<StandardSchemaV1.InferInput<S>, T>;

@@ -1,8 +1,5 @@
 import { and, desc, eq } from "drizzle-orm";
-import { Result } from "better-result";
-import { db } from "#lib/server/db/index.ts";
-import { sessionTable } from "#lib/server/db/schema.ts";
-import { getFirstOrThrow } from "./helpers.ts";
+import { db, sessionTable, getFirstOrNull, getFirstOrThrow } from "#lib/server/db/index.ts";
 
 export const Sessions = {
   create(userId: number, userAgent: string) {
@@ -17,16 +14,12 @@ export const Sessions = {
   },
 
   refresh(sessionId: number, userId: number) {
-    return Result.tryPromise({
-      try: () =>
-        db
-          .update(sessionTable)
-          .set({ issuedAt: new Date() })
-          .where(and(eq(sessionTable.id, sessionId), eq(sessionTable.userId, userId)))
-          .returning()
-          .then(getFirstOrThrow),
-      catch: () => "Failed to update refresh session",
-    });
+    return db
+      .update(sessionTable)
+      .set({ issuedAt: new Date() })
+      .where(and(eq(sessionTable.id, sessionId), eq(sessionTable.userId, userId)))
+      .returning()
+      .then(getFirstOrNull);
   },
 
   getByUserId(userId: number) {
@@ -38,12 +31,8 @@ export const Sessions = {
   },
 
   deleteById(sessionId: number, userId: number) {
-    return Result.tryPromise({
-      try: () =>
-        db
-          .delete(sessionTable)
-          .where(and(eq(sessionTable.id, sessionId), eq(sessionTable.userId, userId))),
-      catch: () => "Failed to delete session",
-    });
+    return db
+      .delete(sessionTable)
+      .where(and(eq(sessionTable.id, sessionId), eq(sessionTable.userId, userId)));
   },
 };

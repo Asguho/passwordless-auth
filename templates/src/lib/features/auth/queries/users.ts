@@ -1,8 +1,8 @@
 import { eq } from "drizzle-orm";
-import { Result } from "better-result";
-import { db } from "#lib/server/db/index.ts";
-import { userTable } from "#lib/server/db/schema.ts";
-import { getFirstOrNull, getFirstOrThrow } from "./helpers.ts";
+import { db, userTable, type sessionTable, getFirstOrNull } from "#lib/server/db/index.ts";
+
+export type User = typeof userTable.$inferSelect;
+export type SessionUser = Readonly<User & { sessionId: typeof sessionTable.$inferSelect.id }>;
 
 export const Users = {
   getByEmail(email: string) {
@@ -14,15 +14,11 @@ export const Users = {
   },
 
   create(user: Readonly<typeof userTable.$inferInsert>) {
-    return Result.tryPromise({
-      try: () =>
-        db
-          .insert(userTable)
-          .values(user)
-          .onConflictDoUpdate({ target: userTable.email, set: { email: user.email } })
-          .returning()
-          .then(getFirstOrThrow),
-      catch: () => "Failed to create user",
-    });
+    return db
+      .insert(userTable)
+      .values(user)
+      .onConflictDoNothing({ target: userTable.email })
+      .returning()
+      .then(getFirstOrNull);
   },
 };

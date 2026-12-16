@@ -1,10 +1,10 @@
 import { z } from "zod";
 import { beforeEach, expect, test, vi } from "vite-plus/test";
-import { jwtCookies } from "#lib/server/auth/jwt.ts";
+import { jwtCookies } from "#lib/server/jwt/index.ts";
 import { command, form, query } from "#lib/server/rpc.ts";
 
 const event = vi.hoisted(() => ({
-  locals: { authUser: null as typeof user | null },
+  locals: { user: null as typeof user | null },
   cookies: { get: vi.fn(), set: vi.fn() },
   request: new Request("https://example.com"),
   getClientAddress: () => "192.0.2.1",
@@ -25,11 +25,11 @@ vi.mock("$app/server", () => {
   };
 });
 
-const user = { id: 1, email: "person@example.com", sessionId: 2 };
+const user = { id: 1, email: "person@example.com", name: "Ada", sessionId: 2 };
 const input = z.object({ name: z.string() });
 
 beforeEach(() => {
-  event.locals.authUser = null;
+  event.locals.user = null;
 });
 
 test("rejects anonymous calls before running a protected handler", async () => {
@@ -44,11 +44,11 @@ test("rejects anonymous calls before running a protected handler", async () => {
 test("reads the session on each call and passes the user after validated input", async () => {
   const request = command(input, (data, { user: account }) => [data.name, account.id]);
   const data = { name: "Ada" };
-  event.locals.authUser = user;
+  event.locals.user = user;
   await expect(request(data)).resolves.toEqual(["Ada", user.id]);
-  event.locals.authUser = null;
+  event.locals.user = null;
   await expect(request(data)).rejects.toMatchObject({ status: 401 });
-  event.locals.authUser = user;
+  event.locals.user = user;
   await expect(query(input, (value, { user: account }) => [value, account])(data)).resolves.toEqual(
     [data, user],
   );
@@ -68,7 +68,7 @@ test("checks permissions before calling handlers", async () => {
   const guarded = command(input, { authorized }, run);
   await expect(guarded({ name: "Ada" })).rejects.toMatchObject({ status: 401 });
   expect(authorized).not.toHaveBeenCalled();
-  event.locals.authUser = user;
+  event.locals.user = user;
   await expect(guarded({ name: "Ada" })).rejects.toMatchObject({ status: 403 });
   expect(authorized).toHaveBeenCalledWith(user);
   expect(run).not.toHaveBeenCalled();
@@ -84,7 +84,7 @@ test("checks permissions before calling handlers", async () => {
 });
 
 test("queries expose only cookie reads", async () => {
-  event.locals.authUser = user;
+  event.locals.user = user;
   const read = query(({ cookies }) => {
     type Writes = Extract<keyof typeof cookies, "set" | "delete">;
     const noWrites: [Writes] extends [never] ? true : false = true;
@@ -100,14 +100,14 @@ test("passes request context last, including optional identity for public handle
   await command(input, { authorized: false }, run)({ name: "Ada" });
   const context = { ...event, user: null };
   expect(run.mock.calls).toEqual([[context], [{ name: "Ada" }, context]]);
-  event.locals.authUser = user;
+  event.locals.user = user;
   await expect(query({ authorized: false }, ({ user: account }) => account)()).resolves.toBe(user);
 });
 
 test("passes the original cookie jar and issue helper to validated forms", async () => {
   const run = vi.fn();
   const issue = vi.fn();
-  event.locals.authUser = user;
+  event.locals.user = user;
   const submit = form(input, run).submit;
   await Reflect.apply(submit, undefined, [{ name: "Ada" }, issue]);
   expect(run).toHaveBeenCalledWith({ name: "Ada" }, issue, { ...event, user });

@@ -1,6 +1,6 @@
 # @asguho/passwordless-auth
 
-A [Svelte CLI community add-on](https://svelte.dev/docs/cli/community) for SvelteKit 3. It turns the RPC helpers created by [agentic guardrails](https://github.com/Asguho/sveltekit-agentic-guardrails) into authenticated remote functions and adds email codes, database sessions and a device list.
+A [Svelte CLI community add-on](https://svelte.dev/docs/cli/community) for SvelteKit 3. It turns the RPC helpers created by [agentic guardrails](https://github.com/Asguho/sveltekit-agentic-guardrails) into authenticated remote functions and adds email verification, first-time registration and database sessions. The install is headless. Reference pages and components live in [demo/src](demo/src).
 
 The [last standalone demo](https://github.com/Asguho/passwordless-auth/tree/e5c2f78d9036ed77ca8b5ea1b960e9dd0d9380cb) includes the old Bun container and deployment files.
 
@@ -24,9 +24,22 @@ Generate a private `AUTH_SECRET` with `openssl rand -base64 32`. Put the result 
 
 Check `DATABASE_URL` first. For a fresh, disposable development database, run `vp run db:push` and `vp dev`. For an existing application, review `vp run db:generate` output and apply the migration through your deployment process. The add-on leaves the home page and `.env` intact. It does not import accounts or sessions from the former demo.
 
-1. Visit `/login` and submit an email address. In development with both delivery settings blank, read the code in the server terminal. Use this mode only on a private development machine.
-2. Enter the code in the same browser at `/otp`. Successful verification creates the account on first use and starts a session.
-3. At `/profile`, review the active sessions, revoke another device or sign out. An anonymous visit to this page redirects to `/login`.
+### Registration and sign-in
+
+Build your pages with the forms and queries exported by `#lib/features/auth/index.ts`. Customize the default redirect destinations in `src/lib/server/auth-routes/index.ts`. The installer leaves existing routes and components untouched.
+
+| Demo page   | RPC                                                            | Behavior                                                                                                                                                        |
+| ----------- | -------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/login`    | `requestCode`                                                  | Submit `email` and read the development code in the terminal.                                                                                                   |
+| `/otp`      | `verifyCode`                                                   | Submit `_code`. Returning users go straight to their profile. New users receive a signed 15-minute registration cookie containing the verified email.           |
+| `/register` | `register`                                                     | Submit `name`. The server trims it, requires 1–100 characters, and takes the email only from the cookie. Only then does it create the user and start a session. |
+| `/profile`  | `getUserOrLogin`, `getAllSessions`, `deleteSession`, `signOut` | Show the user and manage sessions. Use `getUser` on public pages where anonymous access is allowed.                                                             |
+
+An abandoned registration leaves no account or session. A duplicate registration cannot overwrite an existing account or sign in as its owner.
+
+To add a field such as age, add the Drizzle column, validate the input in the `register` Zod schema and add the field to your form. The insert receives the validated fields. Keep server-managed fields out of that schema. `User` is the entire Drizzle select row and `SessionUser` adds the session ID. Update the cached user schema in `cookies.ts` to match. The user JWT and user queries are visible to the client, so keep private data in a separate table or define a narrower session identity before adding private columns.
+
+For existing users, backfill real names before applying the non-null constraint. The installer does not migrate existing data.
 
 ### Local checkouts
 
@@ -51,7 +64,7 @@ If you use [guardrails at a95044a](https://github.com/Asguho/sveltekit-agentic-g
 
 ## RPC policy
 
-The installer adds `src/hooks.server.ts` and stops if a server hook already exists. To keep an existing hook, move it to a separate module before installation and use SvelteKit’s `sequence(handleAuth, existingHandle)` in the generated hook. Import `handleAuth` from `#lib/features/auth/server/index.ts`.
+The installer adds `src/hooks.server.ts` and stops if a server hook already exists. To keep an existing hook, move it to a separate module before installation and use SvelteKit’s `sequence(handleAuth, existingHandle)` in the generated hook. The hook calls `authenticate(event.cookies)` and sets `event.locals.user` before the next handler runs.
 
 The installer replaces the stock guardrails RPC module in `src/lib/server/rpc.ts`. Review existing remote functions when adopting the new defaults. It stops before writing if it detects custom RPC logic or a conflicting generated file. Reapplying the add-on to a complete installation leaves your edits in place.
 
@@ -74,36 +87,29 @@ export const staffEmail = query(
 
 The final argument also includes `cookies`, `request`, `locals`, `getClientAddress` and `fetch`. Only forms and commands can set or delete cookies. Pass required fields to helpers. The RPC implementation calls `getRequestEvent()` before awaiting authorization. Existing handlers that took a user directly should destructure `{ user }` instead.
 
-The user includes `id`, `email` and `sessionId`. Scope database operations to this identity and check authorization for the resource. Pass options immediately before the handler, after any schema. Omitted options and `{ authorized: true }` require a user. A synchronous or asynchronous predicate runs after sign-in and returns HTTP 403 on denial. Use `{ authorized: false }` for anonymous entry points such as requesting and verifying a code. Their context includes `user` as a user or `null`. Keep `prerender` public.
+The user includes `id`, `email`, `name` and `sessionId`. Scope database operations to this identity and check authorization for the resource. Pass options immediately before the handler, after any schema. Omitted options and `{ authorized: true }` require a user. A synchronous or asynchronous predicate runs after sign-in and returns HTTP 403 on denial. Use `{ authorized: false }` for anonymous entry points such as requesting and verifying a code. Their context includes `user` as a user or `null`. Keep `prerender` public.
 
-- `src/lib/features/auth/` contains the remote functions and UI. Routes import its `index.ts`.
-- `src/lib/server/auth/` holds JWT, TOTP, delivery and cookie helpers. Feature database access lives in `src/lib/features/auth/queries/users.ts` and `sessions.ts`. Call `Users.getByEmail(email)` or `Sessions.getByUserId(user.id)`. Forms and JWT payloads use Zod 4 schemas.
-- `src/lib/server/db/passwordless.ts` defines the original `user` and `session` tables with integer IDs. The existing Drizzle schema re-exports these tables.
+- `src/lib/features/auth/` contains the remote functions and server logic. Routes import its `index.ts`.
+- `src/lib/features/auth/server/` owns sign-in, OTP delivery and verification, the authenticated identity and cookie policy. The installer extends `App.Locals.user` in `src/app.d.ts`. Its type combines the full user row with the session ID. Zod validates the cookie payload at runtime.
+- `src/lib/server/jwt/index.ts` and `src/lib/server/rate-limit/index.ts` expose reusable JWT and rate-limiting functions.
+- Feature database access lives in `src/lib/features/auth/queries/users.ts` and `sessions.ts`. Call `Users.getByEmail(email)` or `Sessions.getByUserId(user.id)`. Forms and JWT payloads use Zod 4 schemas.
+- `src/lib/server/db/passwordless.ts` defines the original `user` and `session` tables with integer IDs. The existing Drizzle schema re-exports these tables. The installer appends named exports for both tables and the helpers in `results.ts` to `src/lib/server/db/index.ts`. Queries import everything from this entry point.
 - `tests/passwordless-auth.test.ts` checks the RPC policy. Run it with `vp test run tests/passwordless-auth.test.ts` in the app. The installer keeps existing test scripts and sets `test` to `vp test run` if missing.
 - `src/env.ts`, `.env.example` and `AGENTS.md` document the new settings and coding conventions. The generated app owns this code.
 
 ## Email delivery
 
-Set the following private variables in the server environment. Outside development, missing settings cause delivery to fail. The server never prints a production code.
-
-```dotenv
-PASSWORDLESS_EMAIL_URL=https://mail.example.com/send-login-code
-PASSWORDLESS_EMAIL_TOKEN=replace-with-a-private-token
-```
-
-Supply an HTTPS endpoint that accepts a JSON POST with `Authorization: Bearer <token>` and delivers the code to the specified address. Return a 2xx response within ten seconds. A failed delivery or redirect leaves the browser’s previous verification cookie unchanged. Keep codes, headers and request bodies out of email service logs.
-
-```json
-{ "email": "person@example.com", "code": "042381", "expiresInSeconds": 300 }
-```
+In development, the server prints the sign-in code to the terminal. Production sign-in stops with “No email provider configured.” Implement `sendOTPCode` in `src/lib/features/auth/server/otp.ts` with your email provider before deploying. For asynchronous delivery, make the function async and await it in `requestCode` before setting cookies. Keep codes out of production logs.
 
 The browser gets a signed `verification` cookie with the email and a fresh nonce. The six-digit TOTP uses both values. The cookie expires after five minutes. Production cookies use the `__Host-` prefix and require HTTPS.
 
-The in-memory limiter allows ten combined send and verify attempts per email and client address in a rolling 15-minute window. Used and replaced nonces are tracked in memory for five minutes. Restarting a process clears both protections. For multiple workers, use shared storage for rate limits and atomic nonce consumption.
+Signing in clears the verification cookie in the browser. Resending replaces it. The server does not track consumed nonces, so anyone retaining a code and its matching cookie can create additional sessions until expiry, even after sign-out.
+
+The in-memory limiter allows ten combined send and verify attempts per email and client address in a rolling 15-minute window. Restarting a process resets the limits. For multiple workers, use shared storage for rate limits.
 
 ## JWT cookies
 
-Define each cookie’s name, Zod schema and lifetime in seconds in `src/lib/server/auth/session.ts`. The JWT helper returns the arguments for SvelteKit’s cookie API. Forms and the server hook handle the actual reads and writes.
+Configure cookies and their lifetimes in seconds in `src/lib/features/auth/server/cookies.ts`. The verification cookie and OTP share the same lifetime. The JWT helper returns the arguments for SvelteKit’s cookie API. Forms and the server hook handle the actual reads and writes.
 
 ```ts
 const user = await userCookie.verify(cookies.get(userCookie.name));
@@ -130,7 +136,7 @@ pnpm check
 npm pack --dry-run
 ```
 
-For an integration test, run `vp build` in a freshly generated SQLite app. From this checkout run the following command. It exercises the built SvelteKit server with a disposable database and an in-process email stub.
+For an integration test, use the built SQLite app with reference pages generated by `pnpm run demo` in Guardrails. From this checkout run the following command. It verifies that the production build refuses sign-in without a provider, then exercises the complete flow with terminal delivery in a disposable copy and a temporary database.
 
 ```sh
 pnpm run test:app /absolute/path/to/my-workspace/apps/web

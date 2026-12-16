@@ -3,6 +3,7 @@ import { pgTable, serial, integer, varchar, timestamp } from "drizzle-orm/pg-cor
 export const userTable = pgTable("user", {
   id: serial("id").primaryKey(),
   email: varchar().unique().notNull(),
+  name: varchar().notNull(),
 });
 
 export const sessionTable = pgTable("session", {

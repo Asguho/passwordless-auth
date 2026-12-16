@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
+import {
+  closeSync,
+  cpSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -9,10 +18,32 @@ import { pathToFileURL } from "node:url";
 
 assert(process.argv[2], "Pass the location of a built SQLite app");
 const app = resolve(process.argv[2]);
-const output = pathToFileURL(join(app, ".svelte-kit/output/server/"));
-const { create_server } = await import(new URL("index.js", output));
-const { manifest } = await import(new URL("manifest-full.js", output));
-const server = create_server(manifest);
+async function loadServer(root) {
+  const output = pathToFileURL(join(root, ".svelte-kit/output/server/"));
+  const { create_server } = await import(new URL("index.js", output));
+  const { manifest } = await import(new URL("manifest-full.js", output));
+  const instance = create_server(manifest);
+  await instance.init({ env });
+  return instance;
+}
+
+function buildWithLocalDelivery() {
+  const root = join(directory, "app");
+  for (const file of ["src", "static", "package.json", "tsconfig.json", "vite.config.ts"]) {
+    cpSync(join(app, file), join(root, file), { recursive: true });
+  }
+  symlinkSync(join(app, "node_modules"), join(root, "node_modules"), "dir");
+  const otpFile = join(root, "src/lib/features/auth/server/otp.ts");
+  const source = readFileSync(otpFile, "utf8");
+  writeFileSync(otpFile, source.replace('import { dev } from "$app/env";', "const dev = true;"));
+  execFileSync(join(root, "node_modules/.bin/vite"), ["build"], {
+    cwd: root,
+    env: { ...process.env, ...env },
+  });
+  return loadServer(root);
+}
+
+let server;
 const origin = "https://app.example.invalid";
 const directory = mkdtempSync(join(tmpdir(), "passwordless-test-"));
 const databaseFile = join(directory, "test.db");
@@ -20,13 +51,15 @@ const db = new DatabaseSync(databaseFile);
 const env = {
   AUTH_SECRET: Buffer.alloc(32, 42).toString("base64"),
   DATABASE_URL: pathToFileURL(databaseFile).href,
-  PASSWORDLESS_EMAIL_URL: "https://mail.example.invalid/deliver",
-  PASSWORDLESS_EMAIL_TOKEN: "test",
 };
 let clientAddress = "192.0.2.1";
 const mail = [];
-let deliveryStatus = 204;
-const originalFetch = globalThis.fetch;
+const log = console.log;
+const terminal = mock.method(console, "log", (message, ...args) => {
+  const match = /^Local sign-in code for (.+): (\d{6})$/u.exec(String(message));
+  if (!match) return log(message, ...args);
+  mail.push({ email: match[1], code: match[2] });
+});
 
 async function start() {
   const file = join(directory, "schema.sql");
@@ -47,15 +80,13 @@ async function start() {
   const sql = readFileSync(file, "utf8");
   assert.match(sql, /CREATE TABLE .session/u);
   db.exec(sql);
-  globalThis.fetch = async (url, options) => {
-    assert.equal(url, env.PASSWORDLESS_EMAIL_URL);
-    assert.equal(options.method, "POST");
-    assert.equal(options.headers.authorization, "Bearer test");
-    assert.equal(options.redirect, "error");
-    mail.push(JSON.parse(options.body));
-    return new Response(null, { status: deliveryStatus });
-  };
-  await server.init({ env });
+  server = await loadServer(app);
+  const login = form(await request("/login"), "requestCode");
+  const response = await login("", { email: "delivery@example.com" });
+  assert.match(response.html, /No email provider configured/u);
+  assert.equal(response.headers.getSetCookie().length, 0);
+  assert.equal(mail.length, 0);
+  server = await buildWithLocalDelivery();
 }
 
 async function request(path, cookie = "", fields) {
@@ -110,9 +141,9 @@ function count(table) {
 
 async function testFlow() {
   redirected(await request("/profile"), "/login");
-  const login = form(await request("/login"), "loginWithEmail");
+  const login = form(await request("/login"), "requestCode");
   const otp = await request("/otp");
-  const verify = form(otp, "verifyOTPForm");
+  const verify = form(otp, "verifyCode");
   assert.match(otp.html, /pattern="\[0-9\]\{6\}"/u);
   assert.match(otp.html, /name="_code\//u);
 
@@ -120,20 +151,35 @@ async function testFlow() {
   async function challenge(email, cookie) {
     const response = await send(email, cookie);
     redirected(response, "/otp");
-    const { code, expiresInSeconds, email: recipient } = mail.at(-1);
+    const { code, email: recipient } = mail.at(-1);
     assert.match(code, /^[0-9]{6}$/u);
-    assert.equal(expiresInSeconds, 300);
     assert.equal(recipient, email.trim().toLowerCase());
     const token = readCookie(response, "verification");
     const check = (input = code) => verify(token, { _code: input });
     const wrong = code === "000000" ? "000001" : "000000";
     return { token, check, wrong };
   }
+  const register = form(await request("/register"), "register");
   const access = new Map();
   async function signIn(loginAttempt) {
     const response = await loginAttempt.check();
-    redirected(response, "/profile");
     assert.match(readCookie(response, "verification"), /=$/u);
+    return sessionFrom(response);
+  }
+
+  async function beginRegistration(loginAttempt) {
+    const response = await loginAttempt.check();
+    redirected(response, "/register");
+    assert.match(readCookie(response, "verification"), /=$/u);
+    assert.ok(
+      !response.headers.getSetCookie().some((cookie) => cookie.startsWith("__Host-session=")),
+    );
+    return readCookie(response, "registration");
+  }
+
+  function sessionFrom(response) {
+    redirected(response, "/profile");
+    assert.match(readCookie(response, "registration"), /=$/u);
     const session = readCookie(response, "session");
     const cached = readCookie(response, "user");
     for (const [cookie, lifetime] of [
@@ -150,28 +196,64 @@ async function testFlow() {
 
   assert.match((await send("invalid")).html, /Enter a valid email address/u);
   assert.equal(mail.length, 0);
-  deliveryStatus = 503;
-  assert.match((await send("delivery@example.com")).html, /send a code/u);
-  deliveryStatus = 204;
-
   const first = await challenge("  Account@Example.COM  ");
   const rejected = await first.check(first.wrong);
   assert.match(rejected.html, /OTP not valid/u);
   assert.ok(!rejected.html.includes('value="' + first.wrong + '"'));
   assert.equal(count("user"), 0);
   assert.equal(count("session"), 0);
-  const primary = await signIn(first);
+  const registration = await beginRegistration(first);
+  assert.equal(count("user"), 0);
+  assert.equal(count("session"), 0);
+  redirected(await register("", { name: "Ada" }), "/login");
+  redirected(await register(registration + "x", { name: "Ada" }), "/login");
+  assert.match((await register(registration, { name: "   " })).html, /Enter your name/u);
+  assert.equal((await register(registration, { name: "x".repeat(101) })).status, 200);
+  mock.timers.enable({ apis: ["Date"], now: Date.now() + 901_000 });
+  try {
+    redirected(await register(registration, { name: "Ada" }), "/login");
+  } finally {
+    mock.timers.reset();
+  }
+  assert.equal(count("user"), 0);
+  assert.equal(count("session"), 0);
+  const submissions = await Promise.all([
+    register(registration, { name: "  Ada Lovelace  " }),
+    register(registration, { name: "  Ada Lovelace  " }),
+  ]);
+  assert.equal(submissions.filter(({ status }) => status === 303).length, 1);
+  assert.ok(submissions.some(({ html }) => html.includes("already exists")));
+  const primary = sessionFrom(submissions.find(({ status }) => status === 303));
+  assert.match((await register(registration, { name: "Changed" })).html, /already exists/u);
+  assert.equal(db.prepare('SELECT name FROM "user"').get().name, "Ada Lovelace");
   assert.equal(db.prepare('SELECT email FROM "user"').get().email, "account@example.com");
-  assert.match((await first.check()).html, /OTP not valid/u);
   assert.equal(count("session"), 1);
 
   const secondary = await signIn(await challenge("account@example.com"));
-  const stranger = await signIn(await challenge("someone@example.com"));
+  const otherRegistration = await beginRegistration(await challenge("someone@example.com"));
+  const stranger = sessionFrom(await register(otherRegistration, { name: "Grace" }));
   assert.equal(count("user"), 2);
+  db.exec(`CREATE TRIGGER fail_refresh BEFORE UPDATE ON session
+    BEGIN SELECT RAISE(ABORT, 'session refresh unavailable'); END;`);
+  const log = mock.method(console, "error", () => {});
+  try {
+    const response = await server.respond(
+      new Request(origin + "/profile", { headers: { cookie: primary, accept: "text/html" } }),
+      { getClientAddress: () => clientAddress },
+    );
+    assert.equal(response.status, 500);
+    assert.equal(response.headers.getSetCookie().length, 0);
+    assert.ok(!(await response.text()).includes("session refresh unavailable"));
+  } finally {
+    log.mock.restore();
+    db.exec("DROP TRIGGER fail_refresh");
+  }
   const profile = await request("/profile", primary);
   const renewed = readCookie(profile, "user");
   const cached = await request("/profile", primary + "; " + renewed);
   assert.equal(cached.status, 200);
+  assert.match(cached.html, /Ada Lovelace/u);
+  assert.match(profile.html, /Ada Lovelace/u);
   assert.equal(cached.headers.getSetCookie().length, 0);
   redirected(await request("/profile", renewed), "/login");
   redirected(await request("/profile", primary + "x; " + renewed), "/login");
@@ -216,14 +298,10 @@ async function testFlow() {
 
   clientAddress = "192.0.2.2";
 
-  const concurrent = await challenge("concurrent@example.com");
-  const results = await Promise.all([concurrent.check(), concurrent.check()]);
-  assert.deepEqual(
-    results.map(({ status }) => status).sort((a, b) => a - b),
-    [200, 303],
-  );
-  assert.equal(count("session"), 2);
-  assert.match(results.find(({ status }) => status === 200).html, /OTP not valid/u);
+  const concurrent = await challenge("someone@example.com");
+  const [one, two] = await Promise.all([signIn(concurrent), signIn(concurrent)]);
+  assert.notEqual(one, two);
+  assert.equal(count("session"), 3);
   const expired = await challenge("expired@example.com");
   mock.timers.enable({ apis: ["Date"], now: Date.now() + 301_000 });
   try {
@@ -234,7 +312,9 @@ async function testFlow() {
   const email = "resend@example.com";
   const old = await challenge(email);
   const replacement = await challenge(email, old.token);
-  assert.match((await old.check()).html, /OTP not valid/u);
+  assert.notEqual(old.token, replacement.token);
+  const pending = await beginRegistration(old);
+  sessionFrom(await register(pending, { name: "Lin" }));
   await signIn(replacement);
 
   clientAddress = "192.0.2.3";
@@ -260,10 +340,10 @@ try {
   await start();
   await testFlow();
   console.log(
-    "Passed sign-in, JWT refresh and binding, delivery failure, retries, expiry, replay, revocation and sign-out.",
+    "Passed first-time registration, returning sign-in, JWT refresh and binding, database failure, missing provider, local delivery, retries, expiry, code reuse, revocation and sign-out.",
   );
 } finally {
-  globalThis.fetch = originalFetch;
+  terminal.mock.restore();
   db.close();
   rmSync(directory, { force: true, recursive: true });
 }
