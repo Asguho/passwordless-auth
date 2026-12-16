@@ -66,28 +66,31 @@ If you use [guardrails at a95044a](https://github.com/Asguho/sveltekit-agentic-g
 
 The installer adds `src/hooks.server.ts` and stops if a server hook already exists. To keep an existing hook, move it to a separate module before installation and use SvelteKit’s `sequence(handleAuth, existingHandle)` in the generated hook. The hook calls `authenticate(event.cookies)` and sets `event.locals.user` before the next handler runs.
 
-The installer replaces the stock guardrails RPC module in `src/lib/server/rpc.ts`. Review existing remote functions when adopting the new defaults. It stops before writing if it detects custom RPC logic or a conflicting generated file. Reapplying the add-on to a complete installation leaves your edits in place.
+The installer replaces the stock guardrails RPC module in `src/lib/server/rpc.ts`. Set `access` on every existing query, command and form. It stops before writing if it detects custom RPC logic or a conflicting generated file. Reapplying the add-on to a complete installation leaves your edits in place.
 
 | Helper from `#lib/server/rpc.ts` | Handler without input | Handler with a Standard Schema | Missing session      |
 | -------------------------------- | --------------------- | ------------------------------ | -------------------- |
 | `query`                          | `({ user })`          | `(data, { user })`             | Redirect to `/login` |
 | `command`                        | `({ user })`          | `(data, { user })`             | HTTP 401             |
-| `form`                           | `({ user })`          | `(data, issue, { user })`      | Redirect to `/login` |
+| `form`                           | `({ user })`          | `(data, { user, issue })`      | Redirect to `/login` |
 
 ```ts
 import { query } from "#lib/server/rpc.ts";
 
-export const myAccount = query(({ user }) => ({ id: user.id, email: user.email }));
-export const welcome = query({ authorized: false }, () => "Welcome");
+export const myAccount = query({ access: "authenticated" }, ({ user }) => ({
+  id: user.id,
+  email: user.email,
+}));
+export const welcome = query({ access: "public" }, () => "Welcome");
 export const staffEmail = query(
-  { authorized: (user) => user.email.endsWith("@example.org") },
+  { access: (user) => user.email.endsWith("@example.org") },
   ({ user }) => user.email,
 );
 ```
 
-The final argument also includes `cookies`, `request`, `locals`, `getClientAddress` and `fetch`. Only forms and commands can set or delete cookies. Pass required fields to helpers. The RPC implementation calls `getRequestEvent()` before awaiting authorization. Existing handlers that took a user directly should destructure `{ user }` instead.
+The final argument also includes `cookies`, `request`, `locals`, `getClientAddress` and `fetch`. Only forms and commands can set or delete cookies. Pass required fields to helpers. The RPC implementation calls `getRequestEvent()` before awaiting authorization. When migrating, move the positional schema into `input`, replace `authorized` with `access`, and destructure `issue` from the form event. Without input, pass `{ access: "authenticated" }` or another explicit policy before the handler.
 
-The user includes `id`, `email`, `name` and `sessionId`. Scope database operations to this identity and check authorization for the resource. Pass options immediately before the handler, after any schema. Omitted options and `{ authorized: true }` require a user. A synchronous or asynchronous predicate runs after sign-in and returns HTTP 403 on denial. Use `{ authorized: false }` for anonymous entry points such as requesting and verifying a code. Their context includes `user` as a user or `null`. Keep `prerender` public.
+The user includes `id`, `email`, `name` and `sessionId`. Scope database operations to this identity and check authorization for the resource. Use `form({ input: schema, access: "public" }, handler)` for anonymous entry points. Public handlers receive a user or `null`. Use `access: "authenticated"` to require sign-in. A synchronous or asynchronous predicate runs after sign-in and returns HTTP 403 on denial. Keep `prerender` public.
 
 - `src/lib/features/auth/` contains the remote functions and server logic. Routes import its `index.ts`.
 - `src/lib/features/auth/server/` owns sign-in, OTP delivery and verification, the authenticated identity and cookie policy. The installer extends `App.Locals.user` in `src/app.d.ts`. Its type combines the full user row with the session ID. Zod validates the cookie payload at runtime.

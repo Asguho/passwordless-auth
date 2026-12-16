@@ -32,40 +32,52 @@ beforeEach(() => {
   event.locals.user = null;
 });
 
+test("rejects missing access when defining an RPC", () => {
+  for (const rpc of [query, command, form]) {
+    const run = vi.fn();
+    for (const args of [[run], [{}, run], [{ input }, run]]) {
+      expect(() => Reflect.apply(rpc, undefined, args)).toThrow("RPC access");
+    }
+  }
+});
+
 test("rejects anonymous calls before running a protected handler", async () => {
   const run = vi.fn();
   const login = { status: 303, location: "/login" };
-  await expect(query(run)()).rejects.toMatchObject(login);
-  await expect(command(run)()).rejects.toMatchObject({ status: 401 });
-  await expect(form(run).submit()).rejects.toMatchObject(login);
+  await expect(query({ access: "authenticated" }, run)()).rejects.toMatchObject(login);
+  await expect(command({ access: "authenticated" }, run)()).rejects.toMatchObject({ status: 401 });
+  await expect(form({ access: "authenticated" }, run).submit()).rejects.toMatchObject(login);
   expect(run).not.toHaveBeenCalled();
 });
 
 test("reads the session on each call and passes the user after validated input", async () => {
-  const request = command(input, (data, { user: account }) => [data.name, account.id]);
+  const request = command({ access: "authenticated", input }, (data, { user: account }) => [
+    data.name,
+    account.id,
+  ]);
   const data = { name: "Ada" };
   event.locals.user = user;
   await expect(request(data)).resolves.toEqual(["Ada", user.id]);
   event.locals.user = null;
   await expect(request(data)).rejects.toMatchObject({ status: 401 });
   event.locals.user = user;
-  await expect(query(input, (value, { user: account }) => [value, account])(data)).resolves.toEqual(
-    [data, user],
-  );
+  await expect(
+    query({ access: "authenticated", input }, (value, { user: account }) => [value, account])(data),
+  ).resolves.toEqual([data, user]);
   const run = vi.fn();
-  await form(run).submit();
+  await form({ access: "authenticated" }, run).submit();
   expect(run).toHaveBeenCalledWith({ ...event, user });
 });
 
 test("allows anonymous access through an explicit policy", async () => {
-  const request = query({ authorized: false }, () => Promise.resolve("public"));
+  const request = query({ access: "public" }, () => Promise.resolve("public"));
   await expect(request()).resolves.toBe("public");
 });
 
 test("checks permissions before calling handlers", async () => {
   const run = vi.fn();
   const authorized = vi.fn(async (account: typeof user) => account.id === 99);
-  const guarded = command(input, { authorized }, run);
+  const guarded = command({ input, access: authorized }, run);
   await expect(guarded({ name: "Ada" })).rejects.toMatchObject({ status: 401 });
   expect(authorized).not.toHaveBeenCalled();
   event.locals.user = user;
@@ -73,19 +85,33 @@ test("checks permissions before calling handlers", async () => {
   expect(authorized).toHaveBeenCalledWith(user);
   expect(run).not.toHaveBeenCalled();
   await expect(
-    query(
-      { authorized: (account) => account.id === user.id },
-      ({ user: account }) => account.email,
-    )(),
+    query({ access: (account) => account.id === user.id }, ({ user: account }) => account.email)(),
   ).resolves.toBe(user.email);
-  await expect(command({ authorized: true }, ({ user: account }) => account.id)()).resolves.toBe(
-    user.id,
+  await expect(
+    command({ access: "authenticated" }, ({ user: account }) => account.id)(),
+  ).resolves.toBe(user.id);
+});
+
+test("forms check access before exposing a signed-in user and field issues", async () => {
+  const submitted = vi.fn();
+  const guarded = form(
+    { input, access: (account) => account.id === user.id },
+    ({ name }, { user: account, issue }) => submitted(name, account.id, issue),
   );
+  const issue = vi.fn();
+  const submit = () => Reflect.apply(guarded.submit, undefined, [{ name: "Ada" }, issue]);
+  await expect(submit()).rejects.toMatchObject({ status: 303 });
+  event.locals.user = { ...user, id: 99 };
+  await expect(submit()).rejects.toMatchObject({ status: 403 });
+  expect(submitted).not.toHaveBeenCalled();
+  event.locals.user = user;
+  await submit();
+  expect(submitted).toHaveBeenCalledWith("Ada", user.id, issue);
 });
 
 test("queries expose only cookie reads", async () => {
   event.locals.user = user;
-  const read = query(({ cookies }) => {
+  const read = query({ access: "authenticated" }, ({ cookies }) => {
     type Writes = Extract<keyof typeof cookies, "set" | "delete">;
     const noWrites: [Writes] extends [never] ? true : false = true;
     return noWrites && cookies.get("theme");
@@ -96,22 +122,22 @@ test("queries expose only cookie reads", async () => {
 
 test("passes request context last, including optional identity for public handlers", async () => {
   const run = vi.fn();
-  await form({ authorized: false }, run).submit();
-  await command(input, { authorized: false }, run)({ name: "Ada" });
+  await form({ access: "public" }, run).submit();
+  await command({ input, access: "public" }, run)({ name: "Ada" });
   const context = { ...event, user: null };
   expect(run.mock.calls).toEqual([[context], [{ name: "Ada" }, context]]);
   event.locals.user = user;
-  await expect(query({ authorized: false }, ({ user: account }) => account)()).resolves.toBe(user);
+  await expect(query({ access: "public" }, ({ user: account }) => account)()).resolves.toBe(user);
 });
 
 test("passes the original cookie jar and issue helper to validated forms", async () => {
   const run = vi.fn();
   const issue = vi.fn();
   event.locals.user = user;
-  const submit = form(input, run).submit;
+  const submit = form({ access: "authenticated", input }, run).submit;
   await Reflect.apply(submit, undefined, [{ name: "Ada" }, issue]);
-  expect(run).toHaveBeenCalledWith({ name: "Ada" }, issue, { ...event, user });
-  expect(run.mock.calls[0]?.[2].cookies).toBe(event.cookies);
+  expect(run).toHaveBeenCalledWith({ name: "Ada" }, { ...event, user, issue });
+  expect(run.mock.calls[0]?.[1].cookies).toBe(event.cookies);
 });
 
 test("JWT cookies return set arguments and verify only their own payloads", async () => {

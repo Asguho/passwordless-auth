@@ -9,11 +9,13 @@ import { Users } from "./queries/users.ts";
 import { Sessions } from "./queries/sessions.ts";
 
 export const requestCode = form(
-  z.object({
-    email: z.string().trim().max(254).toLowerCase().pipe(z.email("Enter a valid email address.")),
-  }),
-  { authorized: false },
-  async ({ email }, _issue, { cookies, getClientAddress }) => {
+  {
+    access: "public",
+    input: z.object({
+      email: z.string().trim().max(254).toLowerCase().pipe(z.email("Enter a valid email address.")),
+    }),
+  },
+  async ({ email }, { cookies, getClientAddress }) => {
     const nonce = crypto.randomUUID();
     sendOTPCode(email, nonce, getClientAddress());
     cookies.delete(registrationCookie.name, registrationCookie.options);
@@ -23,9 +25,8 @@ export const requestCode = form(
 );
 
 export const verifyCode = form(
-  z.object({ _code: z.string().regex(/^[0-9]{6}$/u) }),
-  { authorized: false },
-  async ({ _code: otp }, _issue, { cookies, request, getClientAddress }) => {
+  { access: "public", input: z.object({ _code: z.string().regex(/^[0-9]{6}$/u) }) },
+  async ({ _code: otp }, { cookies, request, getClientAddress }) => {
     const payload = await verificationCookie.verify(cookies.get(verificationCookie.name));
     if (!payload) {
       redirect(303, authRoutes.login);
@@ -48,11 +49,13 @@ export const verifyCode = form(
 );
 
 export const register = form(
-  z.object({
-    name: z.string().trim().min(1, "Enter your name.").max(100),
-  }),
-  { authorized: false },
-  async (data, _issue, { cookies, request }) => {
+  {
+    access: "public",
+    input: z.object({
+      name: z.string().trim().min(1, "Enter your name.").max(100),
+    }),
+  },
+  async (data, { cookies, request }) => {
     const registration = await registrationCookie.verify(cookies.get(registrationCookie.name));
     if (!registration) {
       redirect(303, authRoutes.login);
@@ -68,15 +71,15 @@ export const register = form(
   },
 );
 
-export const getUser = query({ authorized: false }, ({ user }) => user);
-export const getUserOrLogin = query(({ user }) => user);
-export const getAllSessions = query(({ user }) => {
+export const getUser = query({ access: "public" }, ({ user }) => user);
+export const getUserOrLogin = query({ access: "authenticated" }, ({ user }) => user);
+export const getAllSessions = query({ access: "authenticated" }, ({ user }) => {
   return Sessions.getByUserId(user.id);
 });
 
 export const deleteSession = form(
-  z.object({ sessionId: z.number() }),
-  async ({ sessionId }, _issue, { user, cookies, locals }) => {
+  { access: "authenticated", input: z.object({ sessionId: z.number() }) },
+  async ({ sessionId }, { user, cookies, locals }) => {
     await Sessions.deleteById(sessionId, user.id);
 
     if (sessionId === user.sessionId) {
@@ -91,7 +94,7 @@ export const deleteSession = form(
   },
 );
 
-export const signOut = form(async ({ user, cookies, locals }) => {
+export const signOut = form({ access: "authenticated" }, async ({ user, cookies, locals }) => {
   await Sessions.deleteById(user.sessionId, user.id);
   locals.user = null;
   for (const cookie of authCookies) {

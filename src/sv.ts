@@ -25,11 +25,14 @@ type AppManifest = {
 };
 
 // Only replace the unmodified guardrails context template or the legacy re-export.
-const guardrailsContextHash = "930a037c03661b33206e3db11da3a4d3a296910e3573ffc1dcbc20661331cc8d";
+const guardrailsContextHashes = new Set([
+  "2b9d8f80192b8da3649e9bcf48caa9da4a4fb9f3b419b57d19ed6b9f1a9ad114",
+  "930a037c03661b33206e3db11da3a4d3a296910e3573ffc1dcbc20661331cc8d",
+]);
 
 function isGuardrailsRpc(source: string) {
   const digest = createHash("sha256").update(source.replaceAll("\r\n", "\n").trim()).digest("hex");
-  if (digest === guardrailsContextHash) return true;
+  if (guardrailsContextHashes.has(digest)) return true;
   const { ast, comments } = parse.script(source);
   const [statement] = ast.body;
   if (
