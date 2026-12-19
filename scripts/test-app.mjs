@@ -285,8 +285,9 @@ async function testFlow() {
   const logout = form(profile, "signOut");
   const signedOut = await logout(primary + "; " + renewed);
   redirected(signedOut, "/login");
-  assert.match(readCookie(signedOut, "user"), /=$/u);
-  assert.match(readCookie(signedOut, "session"), /=$/u);
+  for (const name of ["user", "session", "verification", "registration"]) {
+    assert.match(readCookie(signedOut, name), /=$/u);
+  }
   redirected(await request("/profile", primary), "/login");
   assert.equal(count("session"), 1);
   mock.timers.enable({ apis: ["Date"], now: Date.now() + 31 * 86400_000 });

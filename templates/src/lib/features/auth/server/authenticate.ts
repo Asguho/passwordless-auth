@@ -4,12 +4,12 @@ import { Users } from "../queries/users.ts";
 import { Sessions } from "../queries/sessions.ts";
 
 export async function authenticate(cookies: Readonly<Cookies>) {
-  const session = await sessionCookie.verify(cookies.get(sessionCookie.name));
+  const session = await sessionCookie.get(cookies);
   if (!session) {
     return null;
   }
 
-  const cached = await userCookie.verify(cookies.get(userCookie.name));
+  const cached = await userCookie.get(cookies);
   if (cached && cached.id === session.userId && cached.sessionId === session.id) {
     return cached;
   }
@@ -20,7 +20,7 @@ export async function authenticate(cookies: Readonly<Cookies>) {
   }
 
   const authenticated = { ...user, sessionId: session.id };
-  cookies.set(...(await userCookie.create(authenticated)));
-  cookies.set(...(await sessionCookie.create(session)));
+  await userCookie.set(cookies, authenticated);
+  await sessionCookie.set(cookies, session);
   return authenticated;
 }

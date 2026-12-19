@@ -1,10 +1,10 @@
 import { authRoutes } from "#lib/server/auth-routes/index.ts";
-import { createSession } from "./server/create-session.ts";
+import { clearAuthentication, createSession } from "./server/session.ts";
 import { form, query } from "#lib/server/rpc.ts";
 import { invalid, redirect } from "@sveltejs/kit";
 import { z } from "zod";
 import { sendOTPCode, verifyOTP } from "./server/otp.ts";
-import { authCookies, registrationCookie, verificationCookie } from "./server/cookies.ts";
+import { registrationCookie, verificationCookie } from "./server/cookies.ts";
 import { Users } from "./queries/users.ts";
 import { Sessions } from "./queries/sessions.ts";
 
@@ -18,16 +18,17 @@ export const requestCode = form(
   async ({ email }, { cookies, getClientAddress }) => {
     const nonce = crypto.randomUUID();
     sendOTPCode(email, nonce, getClientAddress());
-    cookies.delete(registrationCookie.name, registrationCookie.options);
-    cookies.set(...(await verificationCookie.create({ email, nonce })));
+    registrationCookie.delete(cookies);
+    await verificationCookie.set(cookies, { email, nonce });
     redirect(303, authRoutes.verification);
   },
 );
 
 export const verifyCode = form(
   { access: "public", input: z.object({ _code: z.string().regex(/^[0-9]{6}$/u) }) },
-  async ({ _code: otp }, { cookies, request, getClientAddress }) => {
-    const payload = await verificationCookie.verify(cookies.get(verificationCookie.name));
+  async ({ _code: otp }, event) => {
+    const { cookies, getClientAddress } = event;
+    const payload = await verificationCookie.get(cookies);
     if (!payload) {
       redirect(303, authRoutes.login);
     }
@@ -37,13 +38,13 @@ export const verifyCode = form(
     }
 
     const user = await Users.getByEmail(email);
-    cookies.delete(verificationCookie.name, verificationCookie.options);
+    verificationCookie.delete(cookies);
     if (!user) {
-      cookies.set(...(await registrationCookie.create({ email })));
+      await registrationCookie.set(cookies, { email });
       redirect(303, authRoutes.registration);
     }
 
-    await createSession(user, cookies, request.headers.get("user-agent") ?? "unknown");
+    await createSession(user, event);
     redirect(303, authRoutes.authenticated);
   },
 );
@@ -55,8 +56,8 @@ export const register = form(
       name: z.string().trim().min(1, "Enter your name.").max(100),
     }),
   },
-  async (data, { cookies, request }) => {
-    const registration = await registrationCookie.verify(cookies.get(registrationCookie.name));
+  async (data, event) => {
+    const registration = await registrationCookie.get(event.cookies);
     if (!registration) {
       redirect(303, authRoutes.login);
     }
@@ -66,27 +67,25 @@ export const register = form(
       invalid("This account already exists. Sign in again.");
     }
 
-    await createSession(user, cookies, request.headers.get("user-agent") ?? "unknown");
+    await createSession(user, event);
     redirect(303, authRoutes.authenticated);
   },
 );
 
 export const getUser = query({ access: "public" }, ({ user }) => user);
 export const getUserOrLogin = query({ access: "authenticated" }, ({ user }) => user);
-export const getAllSessions = query({ access: "authenticated" }, ({ user }) => {
-  return Sessions.getByUserId(user.id);
-});
+export const getAllSessions = query({ access: "authenticated" }, ({ user }) =>
+  Sessions.getByUserId(user.id),
+);
 
 export const deleteSession = form(
   { access: "authenticated", input: z.object({ sessionId: z.number() }) },
-  async ({ sessionId }, { user, cookies, locals }) => {
+  async ({ sessionId }, event) => {
+    const { user } = event;
     await Sessions.deleteById(sessionId, user.id);
 
     if (sessionId === user.sessionId) {
-      locals.user = null;
-      for (const cookie of authCookies) {
-        cookies.delete(cookie.name, cookie.options);
-      }
+      clearAuthentication(event);
       redirect(303, authRoutes.login);
     }
 
@@ -94,11 +93,9 @@ export const deleteSession = form(
   },
 );
 
-export const signOut = form({ access: "authenticated" }, async ({ user, cookies, locals }) => {
+export const signOut = form({ access: "authenticated" }, async (event) => {
+  const { user } = event;
   await Sessions.deleteById(user.sessionId, user.id);
-  locals.user = null;
-  for (const cookie of authCookies) {
-    cookies.delete(cookie.name, cookie.options);
-  }
+  clearAuthentication(event);
   redirect(303, authRoutes.login);
 });

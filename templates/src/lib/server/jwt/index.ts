@@ -7,6 +7,7 @@ import {
   parseJWT,
 } from "@oslojs/jwt";
 import { Result } from "better-result";
+import type { Cookies } from "@sveltejs/kit";
 import type { z } from "zod";
 
 const headerJSON = JSON.stringify({ alg: joseAlgorithmHS256, typ: "JWT" });
@@ -83,9 +84,7 @@ export async function jwtCookies(secretBase64: string, secure: boolean) {
   }) {
     const cookieName = secure ? "__Host-" + name : name;
     return {
-      name: cookieName,
-      options,
-      async create(payload: T) {
+      async set(cookies: Readonly<Pick<Cookies, "set">>, payload: T) {
         const now = Math.floor(Date.now() / 1000);
         const payloadJSON = JSON.stringify({
           iat: now,
@@ -95,9 +94,10 @@ export async function jwtCookies(secretBase64: string, secure: boolean) {
         });
         const token = await signer.sign(payloadJSON);
         const expires = new Date((now + expiration) * 1000);
-        return [cookieName, token, { ...options, expires }] as const;
+        cookies.set(cookieName, token, { ...options, expires });
       },
-      async verify(token: string | undefined) {
+      async get(cookies: Readonly<Pick<Cookies, "get">>) {
+        const token = cookies.get(cookieName);
         if (token === undefined) {
           return null;
         }
@@ -106,6 +106,9 @@ export async function jwtCookies(secretBase64: string, secure: boolean) {
           return schema.parse(validateClaims(payload, name));
         });
         return result.unwrapOr(null);
+      },
+      delete(cookies: Readonly<Pick<Cookies, "delete">>) {
+        cookies.delete(cookieName, options);
       },
     };
   };

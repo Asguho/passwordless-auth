@@ -112,12 +112,12 @@ The in-memory limiter allows ten combined send and verify attempts per email and
 
 ## JWT cookies
 
-Configure cookies and their lifetimes in seconds in `src/lib/features/auth/server/cookies.ts`. The verification cookie and OTP share the same lifetime. The JWT helper returns the arguments for SvelteKit’s cookie API. Forms and the server hook handle the actual reads and writes.
+Configure cookies and their lifetimes in seconds in `src/lib/features/auth/server/cookies.ts`. The verification cookie and OTP share the same lifetime. Pass the SvelteKit cookie jar to each operation. The adapter handles naming, signing, verification and cookie options.
 
 ```ts
-const user = await userCookie.verify(cookies.get(userCookie.name));
-cookies.set(...(await userCookie.create(identity)));
-cookies.delete(userCookie.name, userCookie.options);
+const user = await userCookie.get(cookies);
+await userCookie.set(cookies, identity);
+userCookie.delete(cookies);
 ```
 
 Verification returns `null` for missing, expired, malformed or mismatched tokens. Signing validates the payload and strips fields outside the configured object schema.

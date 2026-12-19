@@ -140,20 +140,33 @@ test("passes the original cookie jar and issue helper to validated forms", async
   expect(run.mock.calls[0]?.[1].cookies).toBe(event.cookies);
 });
 
-test("JWT cookies return set arguments and verify only their own payloads", async () => {
+test("JWT cookies set, verify and delete only their own payloads", async () => {
   const createJwtCookie = await jwtCookies(Buffer.alloc(32, 1).toString("base64"), true);
   const schema = z.object({ id: z.number() });
   const session = createJwtCookie({ name: "session", schema, expiration: 300 });
   const other = createJwtCookie({ name: "other", schema, expiration: 300 });
   const record = { id: 1, userAgent: "private" };
-  const [name, token, options] = await session.create(record);
+  const cookies = { get: vi.fn(), set: vi.fn(), delete: vi.fn() };
+  await session.set(cookies, record);
+  const [name, token, options] = cookies.set.mock.calls[0];
   expect(name).toBe("__Host-session");
   expect(options).toMatchObject({ path: "/", httpOnly: true, secure: true, sameSite: "lax" });
   const claims = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString());
   expect(claims.value).toEqual({ id: 1 });
   expect(options.expires.getTime()).toBe(claims.exp * 1000);
-  expect(await session.verify(token)).toEqual({ id: 1 });
-  expect(await other.verify(token)).toBeNull();
-  expect(await session.verify(undefined)).toBeNull();
-  expect(await session.verify("invalid")).toBeNull();
+  cookies.get.mockReturnValue(token);
+  expect(await session.get(cookies)).toEqual({ id: 1 });
+  expect(cookies.get).toHaveBeenCalledWith(name);
+  expect(await other.get(cookies)).toBeNull();
+  cookies.get.mockReturnValue(undefined);
+  expect(await session.get(cookies)).toBeNull();
+  cookies.get.mockReturnValue("invalid");
+  expect(await session.get(cookies)).toBeNull();
+  session.delete(cookies);
+  expect(cookies.delete).toHaveBeenCalledWith(name, {
+    path: "/",
+    httpOnly: true,
+    secure: true,
+    sameSite: "lax",
+  });
 });
